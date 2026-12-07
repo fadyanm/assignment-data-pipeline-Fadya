@@ -15,20 +15,20 @@ kolom_kategori = [
 # format tanggal yang ada di kolom transaction_date
 format_tanggal = ["%Y-%m-%d", "%d/%m/%Y", "%m-%d-%Y", "%d-%b-%Y"]
 
-# kolom numerik yang mau dinormalisasi pakai min-max
+# kolom numerik yang akan dinormalisasi dengan min-max
 kolom_minmax = [
     "normalized-losses", "wheel-base", "height", "curb-weight", "engine-size", "bore", "stroke",
     "compression-ratio", "horsepower", "peak-rpm", "city-mpg", "highway-mpg", "city-L/100km",
 ]
 
-# kategori yang punya urutan, jadi diubah ke angka langsung
+# convert kategori yang punya urutan ke angka langsung
 mapping_ordinal = {
     "num-of-doors": {"two": 2, "four": 4},
     "num-of-cylinders": {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "eight": 8, "twelve": 12},
     "horsepower-binned": {"Low": 0, "Medium": 1, "High": 2},
 }
 
-# kategori tanpa urutan, pakai one-hot encoding
+# one-hot encoding untuk kategori tanpa urutan
 kolom_onehot = ["make", "aspiration", "body-style", "drive-wheels", "engine-location", "engine-type", "fuel-system"]
 
 
@@ -68,7 +68,7 @@ def inspect_data(df):
 
     print("\nJumlah baris duplikat:", df.duplicated().sum())
 
-    # pakai repr supaya spasi di akhir teks kelihatan, misal 'dodge  '
+    # pakai repr agar spasi di akhir teks terlihat, misal 'dodge  '
     print("\nNilai unik kolom kategorikal:")
     for col in kolom_kategori:
         print(f"- {col}: {df[col].map(repr).value_counts().to_dict()}")
@@ -110,35 +110,37 @@ def clean_data(df):
             df[col] = df[col].str.lower()
     print("- Teks kategori dirapikan (strip spasi, lowercase)")
 
-    # drive-wheels cuma ada fwd, rwd, 4wd. 'awd' dianggap salah input,
-    # diganti dengan nilai yang paling sering muncul untuk merek yang sama
+    # data urut berdasarkan merek, jika baris sebelum dan sesudahnya sama tapi make berbeda/kosong maka diganti dengan make tetangganya
+    sebelum = df["make"].shift(1)
+    sesudah = df["make"].shift(-1)
+    salah_make = (sebelum == sesudah) & (df["make"] != sebelum)
+    print(f"- make salah/kosong: {df.loc[salah_make, 'make'].tolist()} -> {sebelum[salah_make].tolist()}")
+    df.loc[salah_make, "make"] = sebelum[salah_make]
+
+    # drive-wheels cuma ada fwd, rwd, 4wd. 'awd' dianggap salah input, diganti dengan nilai yang paling sering muncul untuk merek yang sama
     salah = ~df["drive-wheels"].isin(["fwd", "rwd", "4wd"])
     print(f"- drive-wheels tidak valid: {df.loc[salah, 'drive-wheels'].tolist()} -> diganti modus per make")
     df.loc[salah, "drive-wheels"] = np.nan
     df["drive-wheels"] = isi_modus_per_grup(df, "drive-wheels", "make")
 
-    # samakan format tanggal. Tanggalnya urut 1 hari per baris,
-    # jadi yang kosong bisa diisi pakai interpolasi
+    # fuel-system idi (indirect injection) hanya dipakai mobil diesel, jika diesel = 1 maka fuel-system harus idi
+    salah_fuel = (df["diesel"] == 1) & (df["fuel-system"] != "idi")
+    print(f"- fuel-system mobil diesel yang bukan idi: {df.loc[salah_fuel, 'fuel-system'].tolist()} -> idi")
+    df.loc[salah_fuel, "fuel-system"] = "idi"
+
+    # samakan format tanggal. Tanggalnya urut 1 hari per baris, jika kosong diisi dengan interpolasi
     tanggal = parse_tanggal(df["transaction_date"])
     tanggal_awal = tanggal.min()
     selisih_hari = (tanggal - tanggal_awal).dt.days.interpolate()
     df["transaction_date"] = tanggal_awal + pd.to_timedelta(selisih_hari, unit="D")
     print(f"- transaction_date diubah ke datetime, {tanggal.isna().sum()} tanggal kosong diisi interpolasi")
 
-    # price itu target, jadi kalau kosong barisnya dihapus (tidak diisi rata-rata)
+    # price = target, jika kosong barisnya dihapus (tidak diisi rata-rata)
     jumlah_price_kosong = df["price"].isna().sum()
     df = df.dropna(subset=["price"]).reset_index(drop=True)
     print(f"- Baris dengan price kosong dihapus: {jumlah_price_kosong} baris")
 
-    # data urut berdasarkan merek, jadi make yang kosong diisi dari baris
-    # sebelum/sesudahnya kalau dua-duanya sama
-    sebelum = df["make"].ffill()
-    sesudah = df["make"].bfill()
-    bisa_diisi = df["make"].isna() & (sebelum == sesudah)
-    df.loc[bisa_diisi, "make"] = sebelum[bisa_diisi]
-    print(f"- make kosong diisi dari baris tetangga: {bisa_diisi.sum()}")
-
-    # jumlah pintu biasanya ikut tipe bodi mobil
+    # jumlah pintu biasanya mengikuti tipe bodi mobil
     n = df["num-of-doors"].isna().sum()
     df["num-of-doors"] = isi_modus_per_grup(df, "num-of-doors", "body-style")
     print(f"- num-of-doors kosong diisi modus per body-style: {n}")
@@ -149,14 +151,13 @@ def clean_data(df):
     df["horsepower"] = df["horsepower"].fillna(median_hp)
     print(f"- horsepower kosong diisi median per horsepower-binned: {n}")
 
-    # horsepower-binned kosong dihitung ulang dari horsepower
-    # batasnya ngikutin data: Low <= 101, Medium 102-155, High >= 156
+    # horsepower-binned kosong dihitung ulang dari horsepower batasnya mengikuti data: Low <= 101, Medium 102-155, High >= 156
     n = df["horsepower-binned"].isna().sum()
     kelas = pd.cut(df["horsepower"], [-np.inf, 101, 155, np.inf], labels=["Low", "Medium", "High"])
     df["horsepower-binned"] = df["horsepower-binned"].fillna(kelas.astype(str))
     print(f"- horsepower-binned kosong diisi dari nilai horsepower: {n}")
 
-    # stroke kosong semuanya mazda mesin rotary, diisi median biar barisnya tidak hilang
+    # stroke kosong semuanya mazda mesin rotary, diisi median agar barisnya tidak hilang
     n = df["stroke"].isna().sum()
     df["stroke"] = df["stroke"].fillna(df["stroke"].median())
     print(f"- stroke kosong diisi median ({df['stroke'].median()}): {n}")
@@ -166,7 +167,7 @@ def clean_data(df):
     print(f"Missing values  : {df_awal.isna().sum().sum()} -> {df.isna().sum().sum()}")
     print(f"Duplikat dihapus: {jumlah_duplikat}")
 
-    # cek kolom mana saja yang isinya berubah
+    # cek kolom yang isinya berubah
     pembanding = df_awal.drop_duplicates().dropna(subset=["price"]).reset_index(drop=True)
     print("Kolom yang berubah:")
     for col in df.columns:
@@ -207,7 +208,7 @@ def transform_data(df):
 
 
 def cek_hasil(df):
-    # pengecekan sederhana sebelum disimpan
+    # cek sebelum disimpan
     assert df.isna().sum().sum() == 0, "masih ada missing values"
     assert df.duplicated().sum() == 0, "masih ada data duplikat"
     assert df[kolom_minmax].min().min() >= 0 and df[kolom_minmax].max().max() <= 1, "hasil min-max di luar 0-1"
